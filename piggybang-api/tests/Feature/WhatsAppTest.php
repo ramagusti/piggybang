@@ -118,6 +118,34 @@ class WhatsAppTest extends TestCase
         Http::assertSent(fn ($r) => ($r['reaction']['message_id'] ?? null) === 'wamid.2');
     }
 
+    public function test_daily_bill_reminders_go_out_as_one_message_per_team(): void
+    {
+        $this->aiReturns();
+        [$org] = $this->pairedOrg();
+        $org->bills()->create(['name' => 'Listrik', 'amount' => 350000, 'due_date' => now()->addDay()->toDateString(), 'recurrence' => 'monthly']);
+        $org->bills()->create(['name' => 'Internet', 'amount' => 400000, 'due_date' => now()->addDays(2)->toDateString(), 'recurrence' => 'monthly',
+            'destination_account' => 'BCA', 'destination_number' => '123']);
+
+        $this->artisan('schedule:test', ['--name' => 'SendBillReminders'])->assertSuccessful();
+        $this->artisan('schedule:test', ['--name' => 'SendBillReminders'])->assertSuccessful(); // same day: nothing new
+
+        $this->assertSame(1, $this->texts('Pengingat tagihan'));
+        $this->assertSame(1, $this->texts("*Listrik* Rp 350.000 — 1 hari lagi\n───────────\n*Internet* Rp 400.000 — 2 hari lagi\nVia: BCA 123"));
+    }
+
+    public function test_same_description_as_before_reuses_that_type_and_category(): void
+    {
+        $this->aiReturns(['description' => 'Mixue', 'type' => 'income', 'category' => ['name' => 'Bonus']]); // the AI gets it wrong
+        [$org, $owner] = $this->pairedOrg();
+        $food = $this->cat($org, 'Food & Beverages');
+        $org->transactions()->create(['type' => 'expense', 'amount' => 20000, 'category_id' => $food->id, 'description' => 'mixue ', 'user_id' => $owner->id, 'transaction_time' => now()->subWeek()]);
+
+        $this->wa('mixue 25rb', 'wamid.1');
+        $tx = $org->transactions()->latest('id')->first();
+        $this->assertSame(['expense', $food->id], [$tx->type, $tx->category_id]);
+        Http::assertSent(fn ($r) => str_contains($r['messages'][0]['content'] ?? '', "SENDER_HISTORY (this sender's earlier records, description => type|category id|category name):\nmixue  => expense|{$food->id}|Food & Beverages"));
+    }
+
     public function test_quota_runs_out_into_reactions_and_last_text_says_so(): void
     {
         $this->aiReturns();

@@ -5,21 +5,28 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Preflight: everything this script rewrites must belong to the deploying user, and the web server must run as it
-# (the server writes caches into its build). Otherwise the deploy would stop halfway: new API, stale web.
+# Preflight: everything this script rewrites must belong to the deploying user, and everything that runs the app must run
+# as it: the web server writes caches into its build; the queue worker and the API's PHP-FPM pool share storage/ (file
+# cache, laravel.log), where a file one user creates is read-only to the other. Otherwise: half-done deploys, 500s.
 me=$(id -un)
-web_user=$(systemctl show -p User --value piggybang-web)
-if [ "$web_user" != "$me" ]; then
-  echo "piggybang-web runs as '${web_user:-root}', deploy runs as '$me'. Fix once: set User=$me in /etc/systemd/system/piggybang-web.service," >&2
-  echo "then: sudo systemctl daemon-reload && sudo chown -R $me:$me $PWD/piggybang-web/.next && sudo systemctl restart piggybang-web" >&2
-  exit 1
-fi
-foreign=$(find piggybang-web/.next .web-build piggybang-api/bootstrap/cache ! -user "$me" -print -quit 2>/dev/null || true)
+for unit in piggybang-web piggybang-queue; do
+  unit_user=$(systemctl show -p User --value "$unit")
+  if [ "$unit_user" != "$me" ]; then
+    echo "$unit runs as '${unit_user:-root}', deploy runs as '$me'. Fix once: set User=$me in /etc/systemd/system/$unit.service," >&2
+    echo "then: sudo systemctl daemon-reload && sudo chown -R $me:$me $PWD/piggybang-web/.next $PWD/piggybang-api/storage && sudo systemctl restart $unit" >&2
+    exit 1
+  fi
+done
+foreign=$(find piggybang-web/.next .web-build piggybang-api/bootstrap/cache piggybang-api/storage ! -user "$me" -print -quit 2>/dev/null || true)
 if [ -n "$foreign" ]; then
-  echo "Not owned by $me: $foreign (built or run as root?)" >&2
-  echo "Fix once: sudo chown -R $me:$me $PWD/piggybang-web/.next $PWD/.web-build $PWD/piggybang-api/bootstrap/cache" >&2
+  echo "Not owned by $me: $foreign (written by root, or by a PHP-FPM pool that isn't running as $me?)" >&2
+  echo "Fix once: run the API's PHP-FPM pool as $me (user = $me in its pool .conf), then:" >&2
+  echo "sudo chown -R $me:$me $PWD/piggybang-web/.next $PWD/.web-build $PWD/piggybang-api/bootstrap/cache $PWD/piggybang-api/storage" >&2
   exit 1
 fi
+
+crontab -l 2>/dev/null | grep -q 'schedule:run' || ls /etc/cron.d/ 2>/dev/null | grep -qi piggy ||
+  echo "warning: no 'php artisan schedule:run' cron found for $me: bill reminders, renewals and weekly summaries won't go out" >&2
 
 last=$(cat .deployed-rev 2>/dev/null || true)
 changed() { [ -z "$last" ] || ! git diff --quiet "$last" HEAD -- "$@" 2>/dev/null; }

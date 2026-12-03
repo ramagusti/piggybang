@@ -20,16 +20,21 @@ use Minishlink\WebPush\VAPID;
 
 // Spec §8. Run `php artisan schedule:work` (dev) or cron `* * * * * php artisan schedule:run` (prod).
 
-Schedule::call(function () { // SendBillReminders: due in ≤3 days (or overdue), once per day per bill
+Schedule::call(function () { // SendBillReminders: due in ≤3 days (or overdue), once per day per bill, one WhatsApp message per team
     Bill::where('is_active', true)->whereDate('due_date', '<=', now()->addDays(3))
         ->where(fn ($q) => $q->whereNull('last_notified_at')->orWhere('last_notified_at', '<', now()->startOfDay()))
-        ->each(function (Bill $bill) {
-            $org = Organization::find($bill->organization_id);
+        ->orderBy('due_date')->get()->groupBy('organization_id')
+        ->each(function ($bills, $orgId) {
+            $org = Organization::find($orgId);
             $admins = $org->memberships()->whereIn('role', ['owner', 'admin'])->whereNotNull('user_id')->with('user')->get()->pluck('user');
-            Notification::send($admins, new BillDue($bill));
-            $d = $bill->daysUntilDue();
-            WhatsAppService::notifyOrganization($org, "📋 *Pengingat tagihan:* {$bill->name} ".WhatsAppService::rupiah($bill->amount).' — '.($d <= 0 ? 'jatuh tempo hari ini' : "$d hari lagi").($bill->destination_number ? "\nVia: {$bill->destination_account} {$bill->destination_number}" : ''));
-            $bill->update(['last_notified_at' => now()]);
+            $bills->each(fn (Bill $bill) => Notification::send($admins, new BillDue($bill)));
+            WhatsAppService::notifyOrganization($org, "📋 *Pengingat tagihan*\n\n".$bills->map(function (Bill $bill) {
+                $d = $bill->daysUntilDue();
+
+                return "*{$bill->name}* ".WhatsAppService::rupiah($bill->amount).' — '.($d < 0 ? 'telat '.abs($d).' hari' : ($d === 0 ? 'jatuh tempo hari ini' : "$d hari lagi"))
+                    .($bill->destination_number ? "\nVia: {$bill->destination_account} {$bill->destination_number}" : '');
+            })->implode("\n───────────\n"));
+            Bill::whereKey($bills->pluck('id'))->update(['last_notified_at' => now()]);
         });
 })->dailyAt('06:00')->timezone('Asia/Jakarta')->name('SendBillReminders')->withoutOverlapping();
 

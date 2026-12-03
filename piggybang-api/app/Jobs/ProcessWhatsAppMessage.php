@@ -97,7 +97,7 @@ class ProcessWhatsAppMessage implements ShouldQueue
             return;
         }
 
-        $output = AiClient::json($this->prompt($org, $user, $this->msg['name'] ?? null, $text));
+        $output = AiClient::json($this->prompt($org, $user, $this->msg['name'] ?? null, $text, $this->similarPast($org, $user, $text)));
         $output['entries'] ??= [];
         $v = Validator::make($output, EntryIngestionService::rules('') + WhatsAppAssistant::rules());
         if ($v->fails()) {
@@ -122,7 +122,7 @@ class ProcessWhatsAppMessage implements ShouldQueue
             return;
         }
 
-        $result = EntryIngestionService::ingest($org, $output['entries'], $user);
+        $result = EntryIngestionService::ingest($org, $this->likeBefore($org, $user, $output['entries']), $user);
         // Text only when it tells the user something: remaining budget for budgets with "notify" on, bill/payday
         // reminders (once a day per team), or a question. Otherwise the free ✅ reaction is the receipt.
         $budget = WhatsAppService::budgetLines($org, $result['transactions']);
@@ -160,10 +160,53 @@ class ProcessWhatsAppMessage implements ShouldQueue
             ."✍️ Catat: \"makan siang 25rb\"\n📊 Tanya: \"pengeluaranku minggu ini\", \"sisa anggaran\", \"tagihan\"\nKetik \"bantuan\" untuk lihat semua.");
     }
 
-    private function prompt(Organization $org, ?User $user, ?string $senderName, string $text): array
+    private const STOPWORDS = ['beli', 'bayar', 'buat', 'sama', 'dan', 'untuk', 'tadi', 'kemarin', 'hari', 'ini', 'itu', 'ribu', 'juta',
+        'yang', 'dari', 'pakai', 'pake', 'lagi', 'aku', 'saya', 'gue', 'the', 'and', 'for'];
+
+    /** The sender's past records whose description shares a word with this message (newest first, one per description). */
+    private function similarPast(Organization $org, ?User $user, string $text)
+    {
+        $words = collect(preg_split('/[^\p{L}]+/u', mb_strtolower($text)))
+            ->filter(fn ($w) => mb_strlen($w) >= 3 && ! in_array($w, self::STOPWORDS, true))->unique()->take(8);
+        if (! $user || $words->isEmpty()) {
+            return collect();
+        }
+
+        // ponytail: LIKE scan over one user's rows; add a trigram index if that ever gets slow.
+        return $org->transactions()->where('transactions.user_id', $user->id)->whereNotNull('category_id')->whereNotNull('description')
+            ->where(fn ($q) => $words->each(fn ($w) => $q->orWhereRaw('LOWER(description) LIKE ?', ["%$w%"])))
+            ->with('category:id,name')->latest('transaction_time')->limit(60)->get()
+            ->unique(fn ($tx) => mb_strtolower(trim($tx->description)))->take(15)->values();
+    }
+
+    /** Same description as one of the sender's past records → same type and category as the latest of them. */
+    private function likeBefore(Organization $org, ?User $user, array $entries): array
+    {
+        if (! $user) {
+            return $entries;
+        }
+        foreach ($entries as &$e) {
+            $desc = mb_strtolower(trim((string) ($e['description'] ?? '')));
+            $past = $desc === '' ? null : $org->transactions()->where('transactions.user_id', $user->id)->whereNotNull('category_id')
+                ->whereRaw('LOWER(TRIM(description)) = ?', [$desc])->latest('transaction_time')->first();
+            if ($past) {
+                if ($past->type !== $e['type']) {
+                    unset($e['budget_id']); // the AI picked among the other type's budgets: let AssignBudget decide
+                }
+                $e['type'] = $past->type;
+                $e['category'] = ['id' => $past->category_id];
+            }
+        }
+
+        return $entries;
+    }
+
+    private function prompt(Organization $org, ?User $user, ?string $senderName, string $text, $past): array
     {
         $cats = $org->categories()->orderBy('type')->orderBy('sort_order')->get(['id', 'type', 'name'])
             ->map(fn ($c) => "{$c->id}|{$c->type}|{$c->name}")->implode("\n");
+        $history = $past->isEmpty() ? '' : "\nSENDER_HISTORY (this sender's earlier records, description => type|category id|category name):\n"
+            .$past->map(fn ($tx) => "{$tx->description} => {$tx->type}|{$tx->category_id}|{$tx->category?->name}")->implode("\n")."\n";
         $members = $org->memberships()->whereNotNull('user_id')->with('user')->get()->pluck('user.name')->implode(', ');
         $aiBudgets = BudgetService::aiRules($org, 'expense')->concat(BudgetService::aiRules($org, 'income'));
         $budgets = $aiBudgets->isEmpty() ? '' : "\n".BudgetService::aiPrompt($aiBudgets);
@@ -188,13 +231,32 @@ Now: {$now->toIso8601String()} ({$now->locale('id')->dayName}, timezone {$org->t
 Sender: {$actor}. Team members: {$members}.
 Date ranges (copy exactly into from/to): {$ranges}.
 VALID_CATEGORIES (id|type|name):
-{$cats}{$budgets}
+{$cats}{$budgets}{$history}
 
 intent "record": the message reports money spent or received. Fill entries.
 - "25k"/"25rb" = 25000, "1,5jt"/"1.5jt" = 1500000. Expense unless clearly income (gaji, gajian, salary, transfer masuk, bonus).
-- Pick the closest category from VALID_CATEGORIES (id and name). Fuel/parking/ojek/toll → transport-like category; electricity/phone credit/internet/subscriptions → bills-like category.
+- SENDER_HISTORY wins: if an item is the same thing or the same merchant as a record there, use that record's type and category id.
+- Otherwise pick the closest category from VALID_CATEGORIES (id and name). Messages are often just an Indonesian merchant, brand or
+  tenant name: work out what that place sells, then pick the category for that. Examples:
+  · food & drink: warteg, warung, nasi padang, bakso, soto, sate, martabak, seblak, Mie Gacoan, Solaria, HokBen, Richeese, Bakmi GM,
+    McD, KFC, A&W, Burger King, Pizza Hut, Yoshinoya, Sushi Tei, Mixue, Chatime, Kopi Kenangan, Janji Jiwa, Fore, Tomoro, Point Coffee,
+    Kopi Soe, Starbucks, J.CO, Holland Bakery, BreadTalk, Roti O, GoFood, GrabFood, ShopeeFood
+  · groceries/daily needs (food-like category if there's no groceries one): Indomaret, Alfamart, Alfamidi, Lawson, FamilyMart,
+    Superindo, Hypermart, Transmart, Lotte Mart, Giant, Hero, Ranch Market, Grand Lucky, Farmers Market, Yogya, Tip Top, sayur, pasar
+  · transport: bensin, Pertamina, Pertalite, Pertamax, Shell, BP, Vivo, parkir, tol, e-toll, Flazz, GoRide, GoCar, GrabBike, GrabCar,
+    Maxim, inDrive, Bluebird, ojek, KRL, MRT, LRT, TransJakarta, KAI, Whoosh, Damri, servis motor/mobil, cuci mobil
+  · bills & subscriptions: PLN, token listrik, PDAM, pulsa, paket data, Telkomsel, XL, Indosat, Tri, Smartfren, by.U, IndiHome, Biznet,
+    First Media, MyRepublic, BPJS, Netflix, Spotify, YouTube Premium, Disney+ Hotstar, Vidio, iCloud, Google One, cicilan, asuransi, iuran
+  · health/selfcare/beauty: apotek, Kimia Farma, K-24, Century, Guardian, Watsons, klinik, dokter, Halodoc, salon, barbershop,
+    Sociolla, Wardah, Somethinc, skincare, gym
+  · clothes: Uniqlo, H&M, Zara, Matahari, Ramayana, Erigo, 3Second, Eiger, sepatu, baju
+  · kids: Mothercare, Kidz Station, Toys Kingdom, popok, susu formula, SPP, les
+  · marketplaces (Shopee, Tokopedia, Lazada, Blibli, TikTok Shop) say where, not what: categorize by the item; no item → Other.
+  Use the team's own category names; a "Groceries", "Housing" or "Entertainment" category beats a broader one when it exists.
 - One entry per item ("bensin 100k sama parkir 5rb" = 2 entries). Relative dates ("kemarin") against Now.
-- description: the sender's own words for that item, copied exactly, minus the amount and date words ("kemarin bensin mobil 100k" → "bensin mobil"). Never translate, rephrase, or replace it with the category name.intent "ask": the message asks about their data (berapa, sisa, cek, lihat, tampilkan, rekap, "?"). Fill ask:
+- description: the sender's own words for that item, copied exactly, minus the amount and date words ("kemarin bensin mobil 100k" → "bensin mobil"). Never translate, rephrase, or replace it with the category name.
+
+intent "ask": the message asks about their data (berapa, sisa, cek, lihat, tampilkan, rekap, "?"). Fill ask:
 - topic: transactions (spending/income/history/totals) | budgets (anggaran, jatah, limit, sisa) | bills (tagihan) | savings (tabungan) | categories | billing (paket, langganan, kuota, bayar) | members (anggota) | help (bisa apa, cara pakai).
 - scope: "me" when about the sender (aku, saya, -ku, punyaku), else "team".
 - type: expense | income | all. category/keyword/member: only if mentioned (member must be one of Team members).
